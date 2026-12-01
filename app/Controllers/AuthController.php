@@ -17,25 +17,47 @@ final class AuthController
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             verify_csrf();
 
-            $nameInput = $_POST['name'] ?? '';
+            $lastNameInput = $_POST['last_name'] ?? '';
+            $firstNameInput = $_POST['first_name'] ?? '';
+            $middleNameInput = $_POST['middle_name'] ?? '';
             $emailInput = $_POST['email'] ?? '';
             $password = $_POST['password'] ?? '';
             $confirm = $_POST['password_confirm'] ?? '';
 
-            $name = is_string($nameInput) ? trim($nameInput) : '';
+            $lastName = is_string($lastNameInput) ? trim($lastNameInput) : '';
+            $firstName = is_string($firstNameInput) ? trim($firstNameInput) : '';
+            $middleName = is_string($middleNameInput) ? trim($middleNameInput) : '';
             $email = is_string($emailInput) ? strtolower(trim($emailInput)) : '';
             $password = is_string($password) ? $password : '';
             $confirm = is_string($confirm) ? $confirm : '';
 
-            if ($name === '' || strlen($name) > 100) {
-                $errors[] = 'Укажите имя длиной не более 100 байт.';
+            if ($lastName === '' || mb_strlen($lastName, 'UTF-8') > 50 || !preg_match('/^[А-Яа-яЁё-]+$/u', $lastName)) {
+                $errors[] = 'Укажите корректную фамилию на кириллице без пробелов.';
             }
-            if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 190) {
+            if ($firstName === '' || mb_strlen($firstName, 'UTF-8') > 50 || !preg_match('/^[А-Яа-яЁё-]+$/u', $firstName)) {
+                $errors[] = 'Укажите корректное имя на кириллице без пробелов.';
+            }
+            if ($middleName !== '' && (mb_strlen($middleName, 'UTF-8') > 50 || !preg_match('/^[А-Яа-яЁё-]+$/u', $middleName))) {
+                $errors[] = 'Отчество должно содержать только русские буквы без пробелов.';
+            }
+
+            $name = trim($lastName . ' ' . $firstName . ($middleName !== '' ? ' ' . $middleName : ''));
+
+            if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 190 || !preg_match('/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/', $email)) {
                 $errors[] = 'Укажите корректный e-mail.';
             }
-            if (strlen($password) < 12) {
-                $errors[] = 'Пароль должен содержать не менее 12 символов.';
+
+            if (mb_strlen($password, 'UTF-8') < 8) {
+                $errors[] = 'Пароль должен содержать не менее 8 символов.';
+            } elseif (
+                !preg_match('/[A-ZА-ЯЁ]/u', $password) ||
+                !preg_match('/[a-zа-яё]/u', $password) ||
+                !preg_match('/\d/', $password) ||
+                !preg_match('/[^A-Za-zА-Яа-яЁё0-9\s]/u', $password)
+            ) {
+                $errors[] = 'Пароль должен содержать заглавную и строчную буквы, цифру и спецсимвол.';
             }
+
             if (password_algorithm() === PASSWORD_DEFAULT && strlen($password) > 72) {
                 $errors[] = 'Для текущего алгоритма пароль не должен превышать 72 байта.';
             }
@@ -96,19 +118,14 @@ final class AuthController
             $email = is_string($emailInput) ? strtolower(trim($emailInput)) : '';
             $password = is_string($password) ? $password : '';
 
-            $user = User::findByEmail($email);
-            $hash = $user['password_hash'] ?? null;
+            $user = $email !== '' ? User::findByEmail($email) : null;
 
-            if (!$user || !is_string($hash) || $hash === '' || !password_verify($password, $hash)) {
-                $errors[] = 'Неверный e-mail или пароль.';
-            } else {
-                if (password_needs_rehash($hash, password_algorithm(), password_options())) {
-                    $newHash = password_hash(
-                        $password,
-                        password_algorithm(),
-                        password_options()
+            if ($user !== null && password_verify($password, $user['password_hash'])) {
+                if (password_needs_rehash($user['password_hash'], password_algorithm(), password_options())) {
+                    User::updatePasswordHash(
+                        (int) $user['id'],
+                        password_hash($password, password_algorithm(), password_options())
                     );
-                    User::updatePasswordHash((int) $user['id'], $newHash);
                 }
 
                 session_regenerate_id(true);
@@ -118,6 +135,8 @@ final class AuthController
                 header('Location: index.php?action=profile');
                 exit;
             }
+
+            $errors[] = 'Неверный e-mail или пароль.';
         }
 
         require __DIR__ . '/../Views/auth/login.php';
@@ -126,25 +145,28 @@ final class AuthController
     public function logout(): void
     {
         if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
-            http_response_code(405);
-            exit('Метод не поддерживается.');
+            header('Location: index.php');
+            exit;
         }
 
         verify_csrf();
 
         $_SESSION = [];
-        $params = session_get_cookie_params();
-        setcookie(session_name(), '', [
-            'expires' => time() - 42000,
-            'path' => $params['path'],
-            'domain' => $params['domain'],
-            'secure' => $params['secure'],
-            'httponly' => $params['httponly'],
-            'samesite' => $params['samesite'] ?? 'Lax',
-        ]);
+        if (ini_get('session.use_cookies')) {
+            $params = session_get_cookie_params();
+            setcookie(
+                session_name(),
+                '',
+                time() - 42000,
+                $params['path'],
+                $params['domain'],
+                $params['secure'],
+                $params['httponly']
+            );
+        }
         session_destroy();
 
-        header('Location: index.php?action=login');
+        header('Location: index.php');
         exit;
     }
 
@@ -152,12 +174,42 @@ final class AuthController
     {
         require_login();
 
-        $user = User::findById((int) $_SESSION['user_id']);
+        $userId = (int) $_SESSION['user_id'];
+        $user = User::findById($userId);
         if ($user === null) {
             $_SESSION = [];
             session_destroy();
             header('Location: index.php?action=login');
             exit;
+        }
+
+        $errors = [];
+        $success = '';
+
+        if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+            verify_csrf();
+
+            $lastName = is_string($_POST['last_name'] ?? null) ? trim($_POST['last_name']) : '';
+            $firstName = is_string($_POST['first_name'] ?? null) ? trim($_POST['first_name']) : '';
+            $middleName = is_string($_POST['middle_name'] ?? null) ? trim($_POST['middle_name']) : '';
+
+            if ($lastName === '' || mb_strlen($lastName, 'UTF-8') > 50 || !preg_match('/^[А-Яа-яЁё-]+$/u', $lastName)) {
+                $errors[] = 'Укажите корректную фамилию на кириллице без пробелов.';
+            }
+            if ($firstName === '' || mb_strlen($firstName, 'UTF-8') > 50 || !preg_match('/^[А-Яа-яЁё-]+$/u', $firstName)) {
+                $errors[] = 'Укажите корректное имя на кириллице без пробелов.';
+            }
+            if ($middleName !== '' && (mb_strlen($middleName, 'UTF-8') > 50 || !preg_match('/^[А-Яа-яЁё-]+$/u', $middleName))) {
+                $errors[] = 'Отчество должно содержать только русские буквы без пробелов.';
+            }
+
+            if (empty($errors)) {
+                $newName = trim($lastName . ' ' . $firstName . ($middleName !== '' ? ' ' . $middleName : ''));
+                User::updateName($userId, $newName);
+                $user['name'] = $newName;
+                $_SESSION['user_name'] = $newName;
+                $success = 'Данные успешно обновлены.';
+            }
         }
 
         require __DIR__ . '/../Views/auth/profile.php';

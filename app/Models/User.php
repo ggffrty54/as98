@@ -51,4 +51,16 @@ final class User
         );
         $stmt->execute(['hash' => $passwordHash, 'id' => $id]);
     }
+    
+    public static function updateName(int $id, string $name): bool
+    {
+        $stmt = Database::connection()->prepare(
+            'UPDATE users SET name = :name WHERE id = :id'
+        );
+        return $stmt->execute([
+            'name' => $name,
+            'id' => $id,
+        ]);
+    }
+
 }
